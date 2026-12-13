@@ -30,7 +30,7 @@ Drill down across your archive with breadcrumbs and live previews of existing fi
 - **Side-by-Side Web Inbox GUI (`doxie-filer-web`)**
   - Live embedded PDF preview alongside AI document summary, extracted metadata, confidence badge, and **"Why this location?"** explanation.
   - **Primary + alternative folders** plus a visual **Folder Picker Dialog** (breadcrumbs, filter, live preview of existing files inside each folder, and `+ New Subfolder`).
-  - **⚡ Analyze All** background batch analyzer with live sidebar status indicators so you never wait between documents.
+  - **Auto-Analyze & Live Inbox Refresh**: new scans are automatically queued for background analysis as soon as they finish OCR (or land in the inbox), and the web UI auto-refreshes with live sidebar status indicators (with an **Auto: ON/OFF** toggle and **⚡ Analyze All** button).
   - **Automatic 👁 Vision fallback**: detects handwritten notes, photos, or garbled OCR and automatically sends page 1 as an image to local vision models (e.g. `qwen/qwen3.5-4b` or `qwen/qwen3.8-27b`).
   - **Fast / Strong model escalation**: fast 4B model by default (~5–8s/PDF) with one-click **Re-analyze with 27B** for tricky documents.
   - **Human-in-the-loop safety**: never moves anything without approval, prevents overwrites, uses atomic moves (sync-friendly), and includes full **History & 1-click Undo**.
@@ -111,7 +111,7 @@ doxie service restart
 
 ### Web GUI
 - Open **Doxie Filer** from your app launcher, run `doxie filer`, or visit `http://127.0.0.1:8401`.
-- Click **`⚡ Analyze All`** to pre-analyze everything in your inbox in the background.
+- New scans appear automatically and are pre-analyzed in the background when **Auto: ON** is enabled (configurable via `DOXIE_AUTO_ANALYZE=1` in `~/.config/doxie-scanner/env`), or click **`⚡ Analyze All`** anytime.
 - Review recommendations side-by-side with the PDF preview, click **`📁 Browse…`** if you want another folder, optionally add a note or save a rule, and click **`Approve & Move`**.
 
 ### CLI
