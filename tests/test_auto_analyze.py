@@ -164,6 +164,7 @@ class TestAutoAnalyze(unittest.TestCase):
             with (
                 mock.patch.object(core, "STATE_DIR", state_dir),
                 mock.patch.object(core, "CACHE_FILE", state_dir / "rec-cache.json"),
+                mock.patch.object(core, "SETTINGS_FILE", state_dir / "filer-settings.json"),
                 mock.patch.object(batch, "start", return_value={"running": True}) as mock_start,
             ):
                 # Brand-new file (age = 1s): first poll records it but waits to settle
@@ -246,6 +247,43 @@ class TestAutoAnalyze(unittest.TestCase):
         with mock.patch.object(auto_export.urllib.request, "urlopen") as mock_open:
             self.assertFalse(auto_export.trigger_filer_analyze(cfg_off, "foo.pdf"))
             mock_open.assert_not_called()
+
+    def test_default_tier_is_strong_and_persists_across_restarts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state_dir = root / "state"
+            settings_file = state_dir / "filer-settings.json"
+            with (
+                mock.patch.object(core, "STATE_DIR", state_dir),
+                mock.patch.object(core, "SETTINGS_FILE", settings_file),
+                mock.patch.object(core, "load_env_file", return_value={}),
+                mock.patch.dict(os.environ, {}, clear=False),
+            ):
+                os.environ.pop("DOXIE_AUTO_ANALYZE_TIER", None)
+                cfg = core.get_config()
+                self.assertEqual(cfg["auto_analyze_tier"], "strong")
+
+                batch1 = filer_web.BatchAnalyzer()
+                self.assertEqual(batch1.default_tier(cfg), "strong")
+                self.assertFalse(batch1.has_saved_tier())
+
+                # User switches to fast in the UI — persisted to filer-settings.json
+                batch1.set_default_tier("fast", persist=True)
+                self.assertEqual(batch1.default_tier(cfg), "fast")
+                self.assertTrue(settings_file.is_file())
+
+                # New BatchAnalyzer (simulating service restart) restores saved tier
+                batch2 = filer_web.BatchAnalyzer()
+                self.assertEqual(batch2.default_tier(cfg), "fast")
+                self.assertTrue(batch2.has_saved_tier())
+
+                # Switching back to strong persists cleanly too
+                batch2.set_default_tier("strong", persist=True)
+                batch3 = filer_web.BatchAnalyzer()
+                self.assertEqual(batch3.default_tier(cfg), "strong")
+
+                with self.assertRaises(ValueError):
+                    batch3.set_default_tier("invalid")
 
 
 if __name__ == "__main__":

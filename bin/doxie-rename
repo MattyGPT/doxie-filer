@@ -234,8 +234,9 @@ def analyze_pdf_for_rename(
         "temperature": 0.1,
         "max_tokens": 500 if tier == "fast" else 1400,
     }
+    llm_base_url = (cfg.get("llm_url") or cfg["lmstudio_url"]).rstrip("/")
     req = urllib.request.Request(
-        f"{cfg['lmstudio_url']}/v1/chat/completions",
+        f"{llm_base_url}/v1/chat/completions",
         data=json.dumps(payload).encode("utf-8"),
         headers={"Content-Type": "application/json"},
         method="POST",

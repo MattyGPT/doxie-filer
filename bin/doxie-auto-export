@@ -130,10 +130,10 @@ def get_config() -> dict[str, Any]:
         default=True,
     )
     auto_analyze_tier = (
-        os.environ.get("DOXIE_AUTO_ANALYZE_TIER") or env.get("DOXIE_AUTO_ANALYZE_TIER") or "fast"
+        os.environ.get("DOXIE_AUTO_ANALYZE_TIER") or env.get("DOXIE_AUTO_ANALYZE_TIER") or "strong"
     ).strip().lower()
     if auto_analyze_tier not in ("fast", "strong"):
-        auto_analyze_tier = "fast"
+        auto_analyze_tier = "strong"
     canon_device = os.environ.get("DOXIE_CANON_DEVICE") or env.get("DOXIE_CANON_DEVICE") or DEFAULT_CANON_DEVICE
 
     return {
@@ -176,7 +176,7 @@ def trigger_filer_analyze(cfg: dict[str, Any], filename: str | None = None) -> b
     if not filer_url:
         return False
     payload: dict[str, Any] = {
-        "tier": cfg.get("auto_analyze_tier", "fast"),
+        "tier": cfg.get("auto_analyze_tier", "strong"),
         "force": False,
         "source": "auto",
     }
