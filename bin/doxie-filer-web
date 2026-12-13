@@ -29,7 +29,7 @@ class BatchAnalyzer:
         self._lock = threading.Lock()
         self._running = False
         self._cancel = False
-        self._tier = "fast"
+        self._tier = core.DEFAULT_ANALYZE_TIER
         self._total = 0
         self._done = 0
         self._failed = 0
@@ -41,24 +41,59 @@ class BatchAnalyzer:
         self._failures: dict[tuple[str, int, int], tuple[int, float]] = {}
         self._suppressed: set[tuple[str, int, int]] = set()
         self._auto_enabled: bool | None = None
+        self._default_tier: str | None = None
 
     @staticmethod
     def _file_sig(item: dict) -> tuple[str, int, int]:
         return (str(item["path"]), int(item["sizeBytes"]), int(item.get("mtimeNs", 0)))
 
+    def default_tier(self, cfg: dict | None = None) -> str:
+        with self._lock:
+            if self._default_tier in ("fast", "strong"):
+                return self._default_tier
+        saved = str(core.load_settings().get("default_tier") or "").strip().lower()
+        if saved in ("fast", "strong"):
+            return saved
+        cfg = cfg or core.get_config()
+        tier = str(cfg.get("auto_analyze_tier") or core.DEFAULT_ANALYZE_TIER).strip().lower()
+        return tier if tier in ("fast", "strong") else core.DEFAULT_ANALYZE_TIER
+
+    def has_saved_tier(self) -> bool:
+        with self._lock:
+            if self._default_tier in ("fast", "strong"):
+                return True
+        saved = str(core.load_settings().get("default_tier") or "").strip().lower()
+        return saved in ("fast", "strong")
+
+    def set_default_tier(self, tier: str, persist: bool = True) -> str:
+        clean = str(tier or "").strip().lower()
+        if clean not in ("fast", "strong"):
+            raise ValueError(f"Invalid model tier: {tier!r} (expected 'strong' or 'fast')")
+        with self._lock:
+            self._default_tier = clean
+        if persist:
+            core.save_settings({"default_tier": clean})
+        return clean
+
     def auto_analyze_enabled(self, cfg: dict | None = None) -> bool:
         with self._lock:
             if self._auto_enabled is not None:
                 return self._auto_enabled
+        saved = core.load_settings().get("auto_analyze")
+        if isinstance(saved, bool):
+            return saved
         cfg = cfg or core.get_config()
         return bool(cfg.get("auto_analyze", True))
 
-    def set_auto_enabled(self, enabled: bool) -> bool:
+    def set_auto_enabled(self, enabled: bool, persist: bool = False) -> bool:
+        val = bool(enabled)
         with self._lock:
-            self._auto_enabled = bool(enabled)
+            self._auto_enabled = val
             if self._auto_enabled:
                 self._suppressed.clear()
-            return self._auto_enabled
+        if persist:
+            core.save_settings({"auto_analyze": val})
+        return val
 
     def status(self, cfg: dict | None = None) -> dict:
         auto_on = self.auto_analyze_enabled(cfg)
@@ -98,13 +133,15 @@ class BatchAnalyzer:
     def start(
         self,
         cfg: dict,
-        tier: str = "fast",
+        tier: str | None = None,
         force: bool = False,
         names: list[str] | None = None,
         source: str = "manual",
     ) -> dict:
         if source == "auto" and not self.auto_analyze_enabled(cfg):
             return self.status(cfg)
+        resolved_tier = tier if tier in ("fast", "strong") else self.default_tier(cfg)
+        tier = resolved_tier
 
         items = core.list_inbox_pdfs(cfg["inbox_dir"])
         if names is not None:
@@ -277,7 +314,7 @@ class AutoAnalyzeWatcher:
 
         return self._batch.start(
             cfg,
-            tier=cfg.get("auto_analyze_tier", "fast"),
+            tier=self._batch.default_tier(cfg),
             force=False,
             names=ready_names,
             source="auto",
@@ -356,6 +393,11 @@ HTML_PAGE = r"""<!doctype html>
     button.primary:hover { filter: brightness(1.06); }
     button.accent { background: rgba(91,156,246,.15); border-color: var(--accent); color: #b7d4ff; }
     button.auto-on { background: rgba(52,199,123,.12); border-color: rgba(52,199,123,.45); color: var(--green); }
+    select.tier-select {
+      background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 6px 10px; cursor: pointer; font-size: 13px; font-family: inherit;
+    }
+    select.tier-select:hover, select.tier-select:focus { border-color: var(--accent); outline: none; }
     button.danger { color: #ff9aa1; border-color: rgba(240,90,101,.4); }
     button.danger:hover { background: rgba(240,90,101,.15); border-color: var(--red); }
 
@@ -486,6 +528,10 @@ HTML_PAGE = r"""<!doctype html>
       <span class="pill" id="targetLabel">Documents</span>
     </h1>
     <div class="header-actions">
+      <select id="modelTierSelect" class="tier-select" title="Default model used for automatic and manual analysis">
+        <option value="strong">Model: Strong</option>
+        <option value="fast">Model: Fast</option>
+      </select>
       <button id="btnAutoAnalyze" class="auto-on" title="Automatically analyze new scans as they arrive in the inbox">Auto: ON</button>
       <button id="btnAnalyzeAll" class="accent">⚡ Analyze All</button>
       <a class="btn" href="http://127.0.0.1:8400" target="_blank">Open Doxie Scanner ↗</a>
@@ -606,8 +652,9 @@ HTML_PAGE = r"""<!doctype html>
       loading: false,
       lastMoveId: null,
       autoAnalyze: true,
+      defaultTier: 'strong',
       modelFast: 'qwen/qwen3.5-4b',
-      modelStrong: 'qwen/qwen3.8-27b',
+      modelStrong: 'qwen/qwen4-35b-a3b',
       batch: { running: false, total: 0, done: 0, failed: 0, current: null },
       pollTimer: null,
       pollingInFlight: false,
@@ -672,6 +719,16 @@ HTML_PAGE = r"""<!doctype html>
         : '0 in inbox';
     }
 
+    function updateModelTierSelect() {
+      const sel = $('modelTierSelect');
+      if (!sel) return;
+      const strongOpt = sel.querySelector('option[value="strong"]');
+      const fastOpt = sel.querySelector('option[value="fast"]');
+      if (strongOpt) strongOpt.textContent = `Model: ${shortModelLabel(state.modelStrong, 'strong')} (Strong)`;
+      if (fastOpt) fastOpt.textContent = `Model: ${shortModelLabel(state.modelFast, 'fast')} (Fast)`;
+      sel.value = state.defaultTier === 'fast' ? 'fast' : 'strong';
+    }
+
     function updateAutoAnalyzeButton() {
       const btn = $('btnAutoAnalyze');
       if (!btn) return;
@@ -692,8 +749,10 @@ HTML_PAGE = r"""<!doctype html>
       state.folders = folders.folders || [];
       if (info.batch) state.batch = info.batch;
       if (typeof info.autoAnalyze === 'boolean') state.autoAnalyze = info.autoAnalyze;
+      if (info.defaultTier === 'fast' || info.defaultTier === 'strong') state.defaultTier = info.defaultTier;
       if (info.modelFast) state.modelFast = info.modelFast;
       if (info.modelStrong) state.modelStrong = info.modelStrong;
+      updateModelTierSelect();
       updateInboxHeader();
       $('inboxPath').textContent = info.inboxDir || '';
       if (info.targetRoot) {
@@ -751,7 +810,7 @@ HTML_PAGE = r"""<!doctype html>
         const rec = await api('/api/recommend', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({name, tier: 'fast', force: false}),
+          body: JSON.stringify({name, tier: state.defaultTier || 'strong', force: false}),
         });
         if (state.selected !== name) return;
         state.rec = rec;
@@ -780,8 +839,12 @@ HTML_PAGE = r"""<!doctype html>
         state.inbox = nextItems;
         state.batch = info.batch || { running: false, total: 0, done: 0, failed: 0, current: null };
         if (typeof info.autoAnalyze === 'boolean') state.autoAnalyze = info.autoAnalyze;
+        if (info.defaultTier === 'fast' || info.defaultTier === 'strong') state.defaultTier = info.defaultTier;
+        if (info.modelFast) state.modelFast = info.modelFast;
+        if (info.modelStrong) state.modelStrong = info.modelStrong;
 
         updateInboxHeader();
+        updateModelTierSelect();
         updateAutoAnalyzeButton();
         updateAnalyzeAllButton();
         renderInbox();
@@ -858,7 +921,8 @@ HTML_PAGE = r"""<!doctype html>
       });
     }
 
-    async function selectPdf(name, tier = 'fast', force = false) {
+    async function selectPdf(name, tier = null, force = false) {
+      tier = tier || state.defaultTier || 'strong';
       state.selected = name;
       state.rec = null;
       state.loading = true;
@@ -1105,6 +1169,23 @@ HTML_PAGE = r"""<!doctype html>
 
     $('toastUndo').onclick = () => state.lastMoveId && doUndo(state.lastMoveId);
     $('btnRefresh').onclick = () => loadAll(true);
+    $('modelTierSelect').onchange = async () => {
+      const nextTier = $('modelTierSelect').value === 'fast' ? 'fast' : 'strong';
+      try {
+        const res = await api('/api/settings', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ defaultTier: nextTier }),
+        });
+        state.defaultTier = res.defaultTier || nextTier;
+        updateModelTierSelect();
+        const label = shortModelLabel(state.defaultTier === 'strong' ? state.modelStrong : state.modelFast, state.defaultTier);
+        showToast(`Default model saved: ${label} (${state.defaultTier})`);
+      } catch (err) {
+        updateModelTierSelect();
+        showToast('Failed to save model setting: ' + err.message);
+      }
+    };
     $('btnAutoAnalyze').onclick = async () => {
       try {
         const next = !state.autoAnalyze;
@@ -1142,7 +1223,7 @@ HTML_PAGE = r"""<!doctype html>
         const status = await api('/api/analyze-all', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ tier: 'fast', force: false }),
+          body: JSON.stringify({ tier: state.defaultTier || 'strong', force: false }),
         });
         state.batch = status;
         updateAnalyzeAllButton();
@@ -1522,6 +1603,7 @@ class FilerHandler(BaseHTTPRequestHandler):
                     "items": items,
                     "batch": BATCH.status(cfg),
                     "autoAnalyze": BATCH.auto_analyze_enabled(cfg),
+                    "defaultTier": BATCH.default_tier(cfg),
                     "modelFast": cfg["model_fast"],
                     "modelStrong": cfg["model_strong"],
                 },
@@ -1588,18 +1670,22 @@ class FilerHandler(BaseHTTPRequestHandler):
         try:
             if parsed.path == "/api/recommend":
                 pdf = self.resolve_inbox_pdf(body.get("name", ""))
-                tier = body.get("tier", "fast")
+                tier = body.get("tier") or BATCH.default_tier(cfg)
                 force = bool(body.get("force", False))
                 rec = core.recommend_for_pdf(pdf, cfg=cfg, tier=tier, bypass_cache=force)
                 self.send_json(200, rec)
                 return
 
             if parsed.path == "/api/analyze-all":
-                tier = body.get("tier") or cfg.get("auto_analyze_tier", "fast")
+                source = str(body.get("source") or "manual")
+                req_tier = body.get("tier")
+                if source == "auto" and BATCH.has_saved_tier():
+                    tier = BATCH.default_tier(cfg)
+                else:
+                    tier = req_tier if req_tier in ("fast", "strong") else BATCH.default_tier(cfg)
                 force = bool(body.get("force", False))
                 raw_names = body.get("names")
                 names = [str(n) for n in raw_names] if isinstance(raw_names, list) else None
-                source = str(body.get("source") or "manual")
                 status = BATCH.start(cfg, tier=tier, force=force, names=names, source=source)
                 self.send_json(202 if status.get("running") else 200, status)
                 return
@@ -1608,19 +1694,36 @@ class FilerHandler(BaseHTTPRequestHandler):
                 self.send_json(200, BATCH.stop(cfg))
                 return
 
+            if parsed.path == "/api/settings":
+                if "defaultTier" in body:
+                    BATCH.set_default_tier(str(body["defaultTier"]), persist=True)
+                if "autoAnalyze" in body:
+                    BATCH.set_auto_enabled(bool(body["autoAnalyze"]), persist=True)
+                self.send_json(
+                    200,
+                    {
+                        "defaultTier": BATCH.default_tier(cfg),
+                        "autoAnalyze": BATCH.auto_analyze_enabled(cfg),
+                        "modelFast": cfg["model_fast"],
+                        "modelStrong": cfg["model_strong"],
+                        "batch": BATCH.status(cfg),
+                    },
+                )
+                return
+
             if parsed.path == "/api/auto-analyze":
                 enabled = bool(body.get("enabled", True))
-                BATCH.set_auto_enabled(enabled)
+                BATCH.set_auto_enabled(enabled, persist=True)
                 if enabled:
                     status = BATCH.start(
                         cfg,
-                        tier=cfg.get("auto_analyze_tier", "fast"),
+                        tier=BATCH.default_tier(cfg),
                         force=False,
                         source="auto",
                     )
                 else:
                     status = BATCH.status(cfg)
-                self.send_json(200, {"autoAnalyze": enabled, "batch": status})
+                self.send_json(200, {"autoAnalyze": enabled, "defaultTier": BATCH.default_tier(cfg), "batch": status})
                 return
 
             if parsed.path == "/api/approve":

@@ -113,7 +113,7 @@ doxie service restart
 
 ### Web GUI
 - Open **Doxie Filer** from your app launcher, run `doxie filer`, or visit `http://127.0.0.1:8401`.
-- New scans appear automatically and are pre-analyzed in the background when **Auto: ON** is enabled (configurable via `DOXIE_AUTO_ANALYZE=1` in `~/.config/doxie-scanner/env`), or click **`⚡ Analyze All`** anytime.
+- New scans appear automatically and are pre-analyzed in the background using the stronger model by default when **Auto: ON** is enabled (switchable anytime via the persistent **Model** selector in the header, or via `DOXIE_AUTO_ANALYZE=1` / `DOXIE_AUTO_ANALYZE_TIER` in `~/.config/doxie-scanner/env`), or click **`⚡ Analyze All`** anytime.
 - Review recommendations side-by-side with the PDF preview, click **`📁 Browse…`** if you want another folder, optionally add a note or save a rule, and click **`Approve & Move`**.
 
 ### CLI

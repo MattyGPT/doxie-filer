@@ -25,12 +25,14 @@ PROFILE_FILE = Path(os.environ.get("DOXIE_PROFILE_FILE") or (CONFIG_DIR / "profi
 HISTORY_FILE = STATE_DIR / "filing-history.jsonl"
 CACHE_FILE = STATE_DIR / "rec-cache.json"
 RULES_FILE = STATE_DIR / "filing-rules.json"
+SETTINGS_FILE = STATE_DIR / "filer-settings.json"
 LMS_BIN = Path(os.environ.get("LMS_BIN") or (Path.home() / ".lmstudio" / "bin" / "lms"))
 
 DEFAULT_INBOX_DIR = Path.home() / "Scans"
 DEFAULT_TARGET_ROOT = Path.home() / "Documents"
 DEFAULT_LMSTUDIO_URL = "http://127.0.0.1:1234"
 DEFAULT_LLM_BACKEND = "auto"
+DEFAULT_ANALYZE_TIER = "strong"
 DEFAULT_MODEL_FAST = "qwen/qwen3.5-4b"
 DEFAULT_MODEL_STRONG = "qwen/qwen3.8-27b"
 DEFAULT_FILER_LISTEN = "127.0.0.1:8401"
@@ -47,6 +49,7 @@ BASE_CUE_STOPWORDS = {
 
 _CACHE_LOCK = threading.Lock()
 _RULES_LOCK = threading.Lock()
+_SETTINGS_LOCK = threading.Lock()
 _LLM_LOCK = threading.Lock()
 _MEMO_LOCK = threading.Lock()
 _HASH_MEMO: dict[tuple[str, int, int], str] = {}
@@ -148,10 +151,10 @@ def get_config() -> dict[str, Any]:
     except ValueError:
         auto_analyze_poll_sec = 5.0
     auto_analyze_tier = (
-        os.environ.get("DOXIE_AUTO_ANALYZE_TIER") or env.get("DOXIE_AUTO_ANALYZE_TIER") or "fast"
+        os.environ.get("DOXIE_AUTO_ANALYZE_TIER") or env.get("DOXIE_AUTO_ANALYZE_TIER") or DEFAULT_ANALYZE_TIER
     ).strip().lower()
     if auto_analyze_tier not in ("fast", "strong"):
-        auto_analyze_tier = "fast"
+        auto_analyze_tier = DEFAULT_ANALYZE_TIER
     return {
         "inbox_dir": inbox,
         "target_root": target,
@@ -263,6 +266,48 @@ def extract_doc_cues(text: str, max_terms: int = 20, profile: dict[str, Any] | N
         counts[lw] = counts.get(lw, 0) + weight
     ranked = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))
     return [k for k, _ in ranked[:max_terms]]
+
+
+def load_settings() -> dict[str, Any]:
+    with _SETTINGS_LOCK:
+        if not SETTINGS_FILE.is_file():
+            return {}
+        try:
+            data = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+
+def save_settings(updates: dict[str, Any]) -> dict[str, Any]:
+    with _SETTINGS_LOCK:
+        current: dict[str, Any] = {}
+        if SETTINGS_FILE.is_file():
+            try:
+                loaded = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    current = loaded
+            except Exception:
+                current = {}
+        for k, v in updates.items():
+            if v is None:
+                current.pop(k, None)
+            else:
+                current[k] = v
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = SETTINGS_FILE.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
+        tmp.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, SETTINGS_FILE)
+        return dict(current)
+
+
+def get_effective_tier(cfg: dict[str, Any] | None = None) -> str:
+    saved = str(load_settings().get("default_tier") or "").strip().lower()
+    if saved in ("fast", "strong"):
+        return saved
+    cfg = cfg or get_config()
+    tier = str(cfg.get("auto_analyze_tier") or DEFAULT_ANALYZE_TIER).strip().lower()
+    return tier if tier in ("fast", "strong") else DEFAULT_ANALYZE_TIER
 
 
 def load_rules() -> list[dict[str, Any]]:
