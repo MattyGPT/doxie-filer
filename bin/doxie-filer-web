@@ -606,6 +606,8 @@ HTML_PAGE = r"""<!doctype html>
       loading: false,
       lastMoveId: null,
       autoAnalyze: true,
+      modelFast: 'qwen/qwen3.5-4b',
+      modelStrong: 'qwen/qwen3.8-27b',
       batch: { running: false, total: 0, done: 0, failed: 0, current: null },
       pollTimer: null,
       pollingInFlight: false,
@@ -615,6 +617,13 @@ HTML_PAGE = r"""<!doctype html>
 
     function esc(s) {
       return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function shortModelLabel(modelId, fallback) {
+      const raw = String(modelId || fallback || '').trim();
+      if (!raw) return fallback || 'LLM';
+      const tail = raw.includes('/') ? raw.split('/').pop() : raw;
+      return tail || raw;
     }
 
     function fmtSize(b) {
@@ -683,6 +692,8 @@ HTML_PAGE = r"""<!doctype html>
       state.folders = folders.folders || [];
       if (info.batch) state.batch = info.batch;
       if (typeof info.autoAnalyze === 'boolean') state.autoAnalyze = info.autoAnalyze;
+      if (info.modelFast) state.modelFast = info.modelFast;
+      if (info.modelStrong) state.modelStrong = info.modelStrong;
       updateInboxHeader();
       $('inboxPath').textContent = info.inboxDir || '';
       if (info.targetRoot) {
@@ -856,8 +867,9 @@ HTML_PAGE = r"""<!doctype html>
       $('previewTitle').textContent = name;
       $('previewMeta').textContent = item ? `${item.pageCount || '?'} pages · ${fmtSize(item.sizeBytes)}` : '';
       $('previewWrap').innerHTML = `<iframe class="pdf-frame" src="/api/pdf?name=${encodeURIComponent(name)}#view=FitH"></iframe>`;
-      $('modelBadge').textContent = tier === 'strong' ? 'Analyzing (27B)...' : 'Analyzing (4B)...';
-      $('recPane').innerHTML = `<div class="empty"><span class="spinner"></span><br><br>Reading PDF text &amp; consulting local LLM (${tier === 'strong' ? 'qwen3.8-27b' : 'qwen3.5-4b'})…<br><small>First load may take a few seconds while LM Studio loads the model.</small></div>`;
+      const activeModel = shortModelLabel(tier === 'strong' ? state.modelStrong : state.modelFast, tier === 'strong' ? 'strong' : 'fast');
+      $('modelBadge').textContent = `Analyzing (${activeModel})...`;
+      $('recPane').innerHTML = `<div class="empty"><span class="spinner"></span><br><br>Reading PDF text &amp; consulting local LLM (${esc(activeModel)})…<br><small>First load may take a few seconds while the local LLM server loads the model.</small></div>`;
 
       try {
         const rec = await api('/api/recommend', {
@@ -966,8 +978,8 @@ HTML_PAGE = r"""<!doctype html>
             <button class="primary" id="btnApprove" style="flex:1; justify-content:center;">Approve &amp; Move</button>
           </div>
           <div class="row">
-            <button class="accent" id="btnStrong">Re-analyze with 27B</button>
-            <button id="btnFast">Re-analyze (4B)</button>
+            <button class="accent" id="btnStrong">Re-analyze (${esc(shortModelLabel(state.modelStrong, 'strong'))})</button>
+            <button id="btnFast">Re-analyze (${esc(shortModelLabel(state.modelFast, 'fast'))})</button>
             <button class="danger" id="btnDelete" style="margin-left:auto;">Delete</button>
           </div>
         </div>
@@ -1510,6 +1522,8 @@ class FilerHandler(BaseHTTPRequestHandler):
                     "items": items,
                     "batch": BATCH.status(cfg),
                     "autoAnalyze": BATCH.auto_analyze_enabled(cfg),
+                    "modelFast": cfg["model_fast"],
+                    "modelStrong": cfg["model_strong"],
                 },
             )
             return

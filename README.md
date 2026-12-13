@@ -71,7 +71,7 @@ Drill down across your archive with breadcrumbs and live previews of existing fi
 
 - **Python 3.11+** (zero third-party Python packages—uses stdlib only!)
 - **OCR & PDF tools**: `tesseract` (with `eng` + `osd`), `poppler` (`pdftotext`, `pdfinfo`, `pdftoppm`), `imagemagick` (`magick`)
-- **Local LLM**: [LM Studio](https://lmstudio.ai/) with `lms` CLI and a local model such as `qwen/qwen3.5-4b` (fast, vision-capable) and optionally `qwen/qwen3.8-27b`
+- **Local LLM**: An OpenAI-compatible local server — either [`llama-server`](https://github.com/ggml-org/llama.cpp) (including router mode with `--models-preset`) or [LM Studio](https://lmstudio.ai/) (`lms` CLI) — with a fast vision-capable model such as `qwen/qwen3.5-4b` and optionally a stronger model such as `qwen/qwen4-35b-a3b`
 - **Optional**:
   - [`andiapps-dev/doxie-scanner`](https://github.com/andiapps-dev/doxie-scanner) binary at `~/.local/bin/doxie-scanner-server` for direct Doxie Pro DX400 USB scanning
   - `sane` (`scanimage`) for on-demand network eSCL/SANE pull-scanning (`doxie canon`)
@@ -93,8 +93,10 @@ Then edit `~/.config/doxie-scanner/env` to set your inbox and target archive pat
 DOXIE_PDF_DIR=~/Scans
 DOXIE_INBOX_DIR=~/Scans
 DOXIE_TARGET_ROOT=~/Documents
+DOXIE_LLM_BACKEND=auto
+DOXIE_LMSTUDIO_URL=http://127.0.0.1:1234
 DOXIE_FILER_MODEL_FAST=qwen/qwen3.5-4b
-DOXIE_FILER_MODEL_STRONG=qwen/qwen3.8-27b
+DOXIE_FILER_MODEL_STRONG=qwen/qwen4-35b-a3b
 ```
 
 Optionally copy `examples/profile.example.json` to `~/.config/doxie-scanner/profile.json` to customize household member aliases, top-level folder notes, and photo/archive directories to ignore during classification.

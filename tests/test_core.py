@@ -128,6 +128,51 @@ class TestDoxieFilerCore(unittest.TestCase):
         self.assertIn("Shared/Kids/Alice/Elementary/IEP", chosen)
         self.assertNotIn("Scans", chosen)
 
+    def test_ensure_lmstudio_model_auto_detects_llamacpp_and_skips_lms(self):
+        cfg = {
+            "llm_url": "http://127.0.0.1:1234",
+            "lmstudio_url": "http://127.0.0.1:1234",
+            "llm_backend": "auto",
+            "context_length": 16384,
+        }
+        fake_models = [
+            {"id": "qwen/qwen3.5-4b", "owned_by": "llamacpp"},
+            {"id": "qwen/qwen4-35b-a3b", "owned_by": "llamacpp"},
+        ]
+        with (
+            mock.patch.object(core, "fetch_openai_models", return_value=fake_models),
+            mock.patch.object(core.subprocess, "run") as mock_run,
+        ):
+            resolved = core.ensure_lmstudio_model(cfg, "qwen/qwen4-35b-a3b")
+            self.assertEqual(resolved, "qwen/qwen4-35b-a3b")
+            mock_run.assert_not_called()
+
+    def test_ensure_lmstudio_model_llamacpp_backend_errors_when_unreachable(self):
+        cfg = {
+            "llm_url": "http://127.0.0.1:1234",
+            "lmstudio_url": "http://127.0.0.1:1234",
+            "llm_backend": "llamacpp",
+            "context_length": 16384,
+        }
+        with (
+            mock.patch.object(core, "fetch_openai_models", return_value=None),
+            mock.patch.object(core.subprocess, "run") as mock_run,
+        ):
+            with self.assertRaises(RuntimeError):
+                core.ensure_lmstudio_model(cfg, "qwen/qwen3.5-4b")
+            mock_run.assert_not_called()
+
+    def test_load_config_llm_url_and_backend_overrides(self):
+        with mock.patch.dict(
+            core.os.environ,
+            {"DOXIE_LLM_URL": "http://127.0.0.1:8080/", "DOXIE_LLM_BACKEND": "llamacpp"},
+            clear=False,
+        ):
+            cfg = core.get_config()
+            self.assertEqual(cfg["llm_url"], "http://127.0.0.1:8080")
+            self.assertEqual(cfg["lmstudio_url"], "http://127.0.0.1:8080")
+            self.assertEqual(cfg["llm_backend"], "llamacpp")
+
 
 if __name__ == "__main__":
     unittest.main()

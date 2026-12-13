@@ -30,6 +30,7 @@ LMS_BIN = Path(os.environ.get("LMS_BIN") or (Path.home() / ".lmstudio" / "bin" /
 DEFAULT_INBOX_DIR = Path.home() / "Scans"
 DEFAULT_TARGET_ROOT = Path.home() / "Documents"
 DEFAULT_LMSTUDIO_URL = "http://127.0.0.1:1234"
+DEFAULT_LLM_BACKEND = "auto"
 DEFAULT_MODEL_FAST = "qwen/qwen3.5-4b"
 DEFAULT_MODEL_STRONG = "qwen/qwen3.8-27b"
 DEFAULT_FILER_LISTEN = "127.0.0.1:8401"
@@ -109,11 +110,20 @@ def get_config() -> dict[str, Any]:
         or env.get("DOXIE_TARGET_ROOT")
         or DEFAULT_TARGET_ROOT
     ).expanduser()
-    lms_url = (
-        os.environ.get("DOXIE_LMSTUDIO_URL")
+    llm_url = (
+        os.environ.get("DOXIE_LLM_URL")
+        or env.get("DOXIE_LLM_URL")
+        or os.environ.get("DOXIE_LMSTUDIO_URL")
         or env.get("DOXIE_LMSTUDIO_URL")
         or DEFAULT_LMSTUDIO_URL
     ).rstrip("/")
+    llm_backend = (
+        os.environ.get("DOXIE_LLM_BACKEND")
+        or env.get("DOXIE_LLM_BACKEND")
+        or DEFAULT_LLM_BACKEND
+    ).strip().lower()
+    if llm_backend not in ("auto", "llamacpp", "lmstudio", "openai"):
+        llm_backend = DEFAULT_LLM_BACKEND
     model_fast = os.environ.get("DOXIE_FILER_MODEL_FAST") or env.get("DOXIE_FILER_MODEL_FAST") or DEFAULT_MODEL_FAST
     model_strong = os.environ.get("DOXIE_FILER_MODEL_STRONG") or env.get("DOXIE_FILER_MODEL_STRONG") or DEFAULT_MODEL_STRONG
     listen = os.environ.get("DOXIE_FILER_LISTEN_ADDR") or env.get("DOXIE_FILER_LISTEN_ADDR") or DEFAULT_FILER_LISTEN
@@ -145,7 +155,9 @@ def get_config() -> dict[str, Any]:
     return {
         "inbox_dir": inbox,
         "target_root": target,
-        "lmstudio_url": lms_url,
+        "llm_url": llm_url,
+        "llm_backend": llm_backend,
+        "lmstudio_url": llm_url,
         "model_fast": model_fast,
         "model_strong": model_strong,
         "listen_addr": listen,
@@ -963,14 +975,55 @@ def lms_running_models() -> list[dict[str, Any]]:
         return []
 
 
+def fetch_openai_models(base_url: str, timeout: float = 2.0) -> list[dict[str, Any]] | None:
+    try:
+        with urllib.request.urlopen(f"{base_url.rstrip('/')}/v1/models", timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        data = payload.get("data")
+        if isinstance(data, list):
+            return [m for m in data if isinstance(m, dict)]
+        return []
+    except Exception:
+        return None
+
+
+def _match_openai_model(models: list[dict[str, Any]], model_key: str) -> str | None:
+    for m in models:
+        ident = str(m.get("id") or "")
+        if ident == model_key:
+            return ident
+    for m in models:
+        ident = str(m.get("id") or "")
+        if ident and ident.startswith(model_key):
+            return ident
+    return None
+
+
+def _is_llamacpp_server(models: list[dict[str, Any]]) -> bool:
+    return any(str(m.get("owned_by") or "").lower() == "llamacpp" for m in models)
+
+
 def ensure_lmstudio_model(cfg: dict[str, Any], model_key: str) -> str:
-    lms_url = cfg["lmstudio_url"]
+    base_url = (cfg.get("llm_url") or cfg["lmstudio_url"]).rstrip("/")
+    backend = (cfg.get("llm_backend") or DEFAULT_LLM_BACKEND).strip().lower()
+
+    if backend in ("llamacpp", "openai"):
+        models = fetch_openai_models(base_url)
+        if models is None:
+            raise RuntimeError(f"Local LLM server not reachable at {base_url}/v1/models")
+        return _match_openai_model(models, model_key) or model_key
+
+    if backend == "auto":
+        models = fetch_openai_models(base_url)
+        if models is not None and (_is_llamacpp_server(models) or not LMS_BIN.is_file()):
+            return _match_openai_model(models, model_key) or model_key
+
     if LMS_BIN.is_file():
         subprocess.run([str(LMS_BIN), "daemon", "up"], capture_output=True, text=True, check=False)
         try:
-            urllib.request.urlopen(f"{lms_url}/v1/models", timeout=2.0)
+            urllib.request.urlopen(f"{base_url}/v1/models", timeout=2.0)
         except Exception:
-            host_port = lms_url.replace("http://", "").replace("https://", "")
+            host_port = base_url.replace("http://", "").replace("https://", "")
             host, _, port = host_port.partition(":")
             subprocess.run(
                 [str(LMS_BIN), "server", "start", "--bind", host or "127.0.0.1", "--port", port or "1234"],
@@ -1010,6 +1063,9 @@ def ensure_lmstudio_model(cfg: dict[str, Any], model_key: str) -> str:
                 return ident or model_key
         return model_key
     return model_key
+
+
+ensure_llm_model = ensure_lmstudio_model
 
 
 def strip_thinking(text: str) -> str:
@@ -1364,8 +1420,9 @@ def recommend_for_pdf(
                 "temperature": 0.15,
                 "max_tokens": 1200 if tier == "fast" else 3072,
             }
+            llm_base_url = (cfg.get("llm_url") or cfg["lmstudio_url"]).rstrip("/")
             req = urllib.request.Request(
-                f"{cfg['lmstudio_url']}/v1/chat/completions",
+                f"{llm_base_url}/v1/chat/completions",
                 data=json.dumps(payload).encode("utf-8"),
                 headers={"Content-Type": "application/json"},
                 method="POST",
