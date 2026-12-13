@@ -47,7 +47,15 @@ BASE_CUE_STOPWORDS = {
 _CACHE_LOCK = threading.Lock()
 _RULES_LOCK = threading.Lock()
 _LLM_LOCK = threading.Lock()
+_MEMO_LOCK = threading.Lock()
 _HASH_MEMO: dict[tuple[str, int, int], str] = {}
+_PAGE_COUNT_MEMO: dict[tuple[str, int, int], int | None] = {}
+
+
+def is_truthy(val: str | None, default: bool = True) -> bool:
+    if val is None or val == "":
+        return default
+    return val.strip().lower() in ("1", "true", "yes", "on")
 
 
 def load_env_file(env_file: Path = ENV_FILE) -> dict[str, str]:
@@ -118,6 +126,22 @@ def get_config() -> dict[str, Any]:
         or env.get("DOXIE_PROFILE_FILE")
         or PROFILE_FILE
     ).expanduser()
+    auto_analyze = is_truthy(
+        os.environ.get("DOXIE_AUTO_ANALYZE") if "DOXIE_AUTO_ANALYZE" in os.environ else env.get("DOXIE_AUTO_ANALYZE"),
+        default=True,
+    )
+    try:
+        auto_analyze_poll_sec = max(
+            1.0,
+            float(os.environ.get("DOXIE_AUTO_ANALYZE_POLL_SEC") or env.get("DOXIE_AUTO_ANALYZE_POLL_SEC") or "5"),
+        )
+    except ValueError:
+        auto_analyze_poll_sec = 5.0
+    auto_analyze_tier = (
+        os.environ.get("DOXIE_AUTO_ANALYZE_TIER") or env.get("DOXIE_AUTO_ANALYZE_TIER") or "fast"
+    ).strip().lower()
+    if auto_analyze_tier not in ("fast", "strong"):
+        auto_analyze_tier = "fast"
     return {
         "inbox_dir": inbox,
         "target_root": target,
@@ -128,6 +152,9 @@ def get_config() -> dict[str, Any]:
         "context_length": ctx_len,
         "scanner_url": scanner_url.rstrip("/"),
         "profile": load_profile(profile_path),
+        "auto_analyze": auto_analyze,
+        "auto_analyze_poll_sec": auto_analyze_poll_sec,
+        "auto_analyze_tier": auto_analyze_tier,
     }
 
 
@@ -150,23 +177,32 @@ def person_aliases(profile: dict[str, Any] | None = None) -> dict[str, tuple[str
 def list_inbox_pdfs(inbox_dir: Path) -> list[dict[str, Any]]:
     if not inbox_dir.is_dir():
         return []
-    items: list[dict[str, Any]] = []
-    for p in sorted(inbox_dir.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
+    entries: list[tuple[float, Path, os.stat_result]] = []
+    for p in inbox_dir.iterdir():
         if (
             not p.is_file()
             or p.suffix.lower() != ".pdf"
             or p.name.startswith(".")
-            or p.name.endswith(".!sync")
-            or p.name.endswith(".rsls")
+            or p.name.endswith((".!sync", ".rsls", ".tmp", ".part", ".crdownload"))
         ):
             continue
-        st = p.stat()
-        pages = get_pdf_page_count(p)
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if st.st_size == 0:
+            continue
+        entries.append((st.st_mtime, p, st))
+    entries.sort(key=lambda t: t[0], reverse=True)
+    items: list[dict[str, Any]] = []
+    for _mtime, p, st in entries:
+        pages = get_pdf_page_count(p, st=st)
         items.append(
             {
                 "name": p.name,
                 "path": str(p),
                 "sizeBytes": st.st_size,
+                "mtimeNs": st.st_mtime_ns,
                 "modifiedAt": dt.datetime.fromtimestamp(st.st_mtime).astimezone().isoformat(),
                 "pageCount": pages,
             }
@@ -174,17 +210,31 @@ def list_inbox_pdfs(inbox_dir: Path) -> list[dict[str, Any]]:
     return items
 
 
-def get_pdf_page_count(pdf_path: Path) -> int | None:
+def get_pdf_page_count(pdf_path: Path, st: os.stat_result | None = None) -> int | None:
     if not shutil.which("pdfinfo"):
         return None
+    try:
+        st = st or pdf_path.stat()
+    except OSError:
+        return None
+    key = (str(pdf_path), st.st_size, st.st_mtime_ns)
+    with _MEMO_LOCK:
+        if key in _PAGE_COUNT_MEMO:
+            return _PAGE_COUNT_MEMO[key]
     proc = subprocess.run(["pdfinfo", str(pdf_path)], capture_output=True, text=True, check=False)
+    pages: int | None = None
     for line in (proc.stdout or "").splitlines():
         if line.startswith("Pages:"):
             try:
-                return int(line.split(":", 1)[1].strip())
+                pages = int(line.split(":", 1)[1].strip())
+                break
             except ValueError:
-                return None
-    return None
+                pages = None
+    with _MEMO_LOCK:
+        if len(_PAGE_COUNT_MEMO) > 500:
+            _PAGE_COUNT_MEMO.clear()
+        _PAGE_COUNT_MEMO[key] = pages
+    return pages
 
 
 def extract_doc_cues(text: str, max_terms: int = 20, profile: dict[str, Any] | None = None) -> list[str]:
@@ -496,26 +546,32 @@ def suggest_rules_from_history() -> list[dict[str, Any]]:
 def sha256_file(path: Path) -> str:
     st = path.stat()
     key = (str(path), st.st_size, st.st_mtime_ns)
-    if key in _HASH_MEMO:
-        return _HASH_MEMO[key]
+    with _MEMO_LOCK:
+        if key in _HASH_MEMO:
+            return _HASH_MEMO[key]
     h = hashlib.sha256()
     with path.open("rb") as f:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     digest = h.hexdigest()
-    if len(_HASH_MEMO) > 500:
-        _HASH_MEMO.clear()
-    _HASH_MEMO[key] = digest
+    with _MEMO_LOCK:
+        if len(_HASH_MEMO) > 500:
+            _HASH_MEMO.clear()
+        _HASH_MEMO[key] = digest
     return digest
 
 
-def get_cached_recommendation(pdf_path: Path, cfg: dict[str, Any] | None = None) -> dict[str, Any] | None:
+def get_cached_recommendation(
+    pdf_path: Path,
+    cfg: dict[str, Any] | None = None,
+    cache: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
     cfg = cfg or get_config()
     try:
         fhash = sha256_file(pdf_path)
     except OSError:
         return None
-    cache = load_cache()
+    cache = cache if cache is not None else load_cache()
     for model_key in (cfg["model_strong"], cfg["model_fast"]):
         rec = cache.get(f"{fhash}:{model_key}")
         if rec:

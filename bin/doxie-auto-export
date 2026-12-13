@@ -23,6 +23,7 @@ from typing import Any
 ENV_FILE = Path.home() / ".config" / "doxie-scanner" / "env"
 STATE_FILE = Path.home() / ".local" / "share" / "doxie-scanner" / "exported.json"
 DEFAULT_LISTEN = "127.0.0.1:8400"
+DEFAULT_FILER_LISTEN = "127.0.0.1:8401"
 DEFAULT_PDF_DIR = Path.home() / "Scans"
 DEFAULT_CANON_DEVICE = ""
 FALLBACK_SOURCE = "doxie-pro"
@@ -95,30 +96,56 @@ def is_truthy(val: str | None, default: bool = True) -> bool:
     return val.strip().lower() in ("1", "true", "yes", "on")
 
 
-def get_config() -> dict[str, Any]:
-    env = load_env_file()
-    addr = os.environ.get("DOXIE_URL") or env.get("DOXIE_LISTEN_ADDR", DEFAULT_LISTEN)
+def normalize_http_url(addr: str) -> str:
+    addr = addr.strip()
     if addr.startswith(":"):
         addr = f"127.0.0.1{addr}"
     elif addr.startswith("0.0.0.0:"):
         addr = "127.0.0.1:" + addr.split(":", 1)[1]
     if not addr.startswith("http://") and not addr.startswith("https://"):
         addr = f"http://{addr}"
+    return addr.rstrip("/")
+
+
+def get_config() -> dict[str, Any]:
+    env = load_env_file()
+    addr = normalize_http_url(os.environ.get("DOXIE_URL") or env.get("DOXIE_LISTEN_ADDR", DEFAULT_LISTEN))
+    filer_url = normalize_http_url(
+        os.environ.get("DOXIE_FILER_URL")
+        or env.get("DOXIE_FILER_URL")
+        or os.environ.get("DOXIE_FILER_LISTEN_ADDR")
+        or env.get("DOXIE_FILER_LISTEN_ADDR", DEFAULT_FILER_LISTEN)
+    )
 
     pdf_dir = Path(os.environ.get("DOXIE_PDF_DIR") or env.get("DOXIE_PDF_DIR") or DEFAULT_PDF_DIR).expanduser()
     ocr_lang = os.environ.get("DOXIE_OCR_LANG") or env.get("DOXIE_OCR_LANG", "eng")
     jpeg_quality = int(os.environ.get("DOXIE_PDF_JPEG_QUALITY") or env.get("DOXIE_PDF_JPEG_QUALITY", "88"))
     poll_sec = float(os.environ.get("DOXIE_AUTO_EXPORT_POLL_SEC") or env.get("DOXIE_AUTO_EXPORT_POLL_SEC", "2"))
-    watch_incoming = is_truthy(os.environ.get("DOXIE_WATCH_INCOMING") or env.get("DOXIE_WATCH_INCOMING"), default=True)
+    watch_incoming = is_truthy(
+        os.environ.get("DOXIE_WATCH_INCOMING") if "DOXIE_WATCH_INCOMING" in os.environ else env.get("DOXIE_WATCH_INCOMING"),
+        default=True,
+    )
+    auto_analyze = is_truthy(
+        os.environ.get("DOXIE_AUTO_ANALYZE") if "DOXIE_AUTO_ANALYZE" in os.environ else env.get("DOXIE_AUTO_ANALYZE"),
+        default=True,
+    )
+    auto_analyze_tier = (
+        os.environ.get("DOXIE_AUTO_ANALYZE_TIER") or env.get("DOXIE_AUTO_ANALYZE_TIER") or "fast"
+    ).strip().lower()
+    if auto_analyze_tier not in ("fast", "strong"):
+        auto_analyze_tier = "fast"
     canon_device = os.environ.get("DOXIE_CANON_DEVICE") or env.get("DOXIE_CANON_DEVICE") or DEFAULT_CANON_DEVICE
 
     return {
-        "base_url": addr.rstrip("/"),
+        "base_url": addr,
+        "filer_url": filer_url,
         "pdf_dir": pdf_dir,
         "ocr_lang": ocr_lang,
         "jpeg_quality": max(50, min(100, jpeg_quality)),
         "poll_sec": max(0.5, poll_sec),
         "watch_incoming": watch_incoming,
+        "auto_analyze": auto_analyze,
+        "auto_analyze_tier": auto_analyze_tier,
         "canon_device": canon_device,
     }
 
@@ -139,6 +166,33 @@ def http_get(base_url: str, path: str, timeout: float = 60.0) -> bytes:
 
 def http_get_json(base_url: str, path: str, timeout: float = 30.0) -> Any:
     return json.loads(http_get(base_url, path, timeout=timeout).decode("utf-8"))
+
+
+def trigger_filer_analyze(cfg: dict[str, Any], filename: str | None = None) -> bool:
+    """Ask the local Doxie Filer service to analyze a newly saved inbox PDF in the background."""
+    if not cfg.get("auto_analyze", True):
+        return False
+    filer_url = cfg.get("filer_url")
+    if not filer_url:
+        return False
+    payload: dict[str, Any] = {
+        "tier": cfg.get("auto_analyze_tier", "fast"),
+        "force": False,
+        "source": "auto",
+    }
+    if filename:
+        payload["names"] = [filename]
+    req = urllib.request.Request(
+        f"{filer_url}/api/analyze-all",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            return 200 <= resp.status < 300
+    except Exception:
+        return False
 
 
 def slugify(value: str, max_len: int = 40) -> str:
@@ -456,6 +510,9 @@ def export_searchable_pdf(
             f"{dest.name} ({len(pages)} page{'s' if len(pages) != 1 else ''})",
         )
 
+    if explicit_out is None:
+        trigger_filer_analyze(cfg, dest.name)
+
     return dest, source, len(pages)
 
 
@@ -558,6 +615,8 @@ def normalize_incoming_file(
             f"{dest.name} ({pages} page{'s' if pages != 1 else ''})",
         )
 
+    trigger_filer_analyze(cfg, dest.name)
+
     return dest, source, pages, did_ocr
 
 
@@ -639,6 +698,8 @@ def scan_from_canon(
 
     record_known_file(dest, source_slug, "canon-escl")
     notify("Canon Scan Saved", f"{dest.name} ({len(pages_imgs)} page{'s' if len(pages_imgs) != 1 else ''})")
+    if explicit_out is None:
+        trigger_filer_analyze(cfg, dest.name)
     return dest, source_slug, len(pages_imgs)
 
 
