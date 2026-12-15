@@ -21,6 +21,8 @@ ln -sfn "${REPO_DIR}/doxie_filer/core.py" "${LIB_DIR}/filer_core.py"
 echo "Installing systemd user units..."
 cp "${REPO_DIR}/systemd/doxie-auto-export.service" "${SYSTEMD_DIR}/doxie-auto-export.service"
 cp "${REPO_DIR}/systemd/doxie-filer.service" "${SYSTEMD_DIR}/doxie-filer.service"
+cp "${REPO_DIR}/systemd/doxie-rename.service" "${SYSTEMD_DIR}/doxie-rename.service"
+cp "${REPO_DIR}/systemd/doxie-rename.timer" "${SYSTEMD_DIR}/doxie-rename.timer"
 if [[ -x "${BIN_DIR}/doxie-scanner-server" ]]; then
   cp "${REPO_DIR}/systemd/doxie-scanner.service" "${SYSTEMD_DIR}/doxie-scanner.service"
 fi
@@ -42,7 +44,7 @@ if [[ ! -f "${CONF_DIR}/profile.json" ]]; then
 fi
 
 systemctl --user daemon-reload
-systemctl --user enable --now doxie-auto-export.service doxie-filer.service
+systemctl --user enable --now doxie-auto-export.service doxie-filer.service doxie-rename.timer
 if [[ -f "${SYSTEMD_DIR}/doxie-scanner.service" ]]; then
   systemctl --user enable --now doxie-scanner.service
 fi

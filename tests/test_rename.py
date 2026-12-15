@@ -52,6 +52,66 @@ class TestDoxieRename(unittest.TestCase):
             self.assertTrue(src.is_file())
             self.assertFalse(dest.exists())
 
+    def test_list_clean_siblings_and_prompt(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / "2026-12-11 Acme Corp Pay Statement - Period 11-29-2026 to 12-12-2026.pdf").write_bytes(b"%PDF")
+            (d / "2026-11-27 Acme Corp Pay Statement - Period 11-15-2026 to 11-28-2026.pdf").write_bytes(b"%PDF")
+            (d / "download2.pdf").write_bytes(b"%PDF")
+            target = d / "download3.pdf"
+            target.write_bytes(b"%PDF")
+
+            siblings = doxie_rename.list_clean_siblings(target)
+            self.assertEqual(
+                siblings,
+                [
+                    "2026-12-11 Acme Corp Pay Statement - Period 11-29-2026 to 12-12-2026.pdf",
+                    "2026-11-27 Acme Corp Pay Statement - Period 11-15-2026 to 11-28-2026.pdf",
+                ],
+            )
+            sys_p, usr_p = doxie_rename.build_rename_prompt(
+                "Taxes",
+                "download3.pdf",
+                "Pay Statement",
+                {},
+                use_vision=False,
+                sibling_names=siblings,
+                validate_content=True,
+            )
+            self.assertIn("VALIDATE against the PDF content", sys_p)
+            self.assertIn("Existing sibling PDFs in this folder", usr_p)
+            self.assertIn("2026-12-11 Acme Corp Pay Statement", usr_p)
+
+    def test_seed_rename_state_respects_seed_log_errors(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "archive"
+            root.mkdir()
+            ok_pdf = root / "2026-01-01 Clean.pdf"
+            err_pdf = root / "2022 Bad.pdf"
+            new_pdf = root / "download.pdf"
+            for p in (ok_pdf, err_pdf, new_pdf):
+                p.write_bytes(b"%PDF-1.4\n")
+
+            log_path = Path(td) / "seed.jsonl"
+            log_path.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"status": "kept_clean_iso", "old_path": str(ok_pdf), "new_path": str(ok_pdf)}),
+                        json.dumps({"status": "error", "old_path": str(err_pdf), "new_path": str(err_pdf)}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            state_path = Path(td) / "state.json"
+            seeded, unseeded = doxie_rename.seed_rename_state(root, set(), state_path, from_log=log_path)
+            self.assertEqual(seeded, 1)
+            self.assertEqual(unseeded, 2)
+            state = doxie_rename.load_rename_state(state_path)
+            self.assertIn(str(ok_pdf.resolve()), state["files"])
+            self.assertNotIn(str(err_pdf.resolve()), state["files"])
+            self.assertNotIn(str(new_pdf.resolve()), state["files"])
+
 
 if __name__ == "__main__":
     unittest.main()
