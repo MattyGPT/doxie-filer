@@ -1,0 +1,10 @@
+[Unit]
+Description=Doxie Rename Incremental PDF Validator & Renamer
+After=network.target llama-server.service
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+EnvironmentFile=-%h/.config/doxie-scanner/env
+ExecStart=%h/.local/bin/doxie-rename --incremental --validate-content --strong --min-age-sec 60 --notify

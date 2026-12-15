@@ -28,6 +28,12 @@ except ImportError:
     import filer_core as core
 
 DEFAULT_SKIP_TOP_DIRS = {"Scans", "Camera Uploads"}
+DEFAULT_STATE_FILE = core.STATE_DIR / "rename-state.json"
+
+GENERIC_FILENAME_RE = re.compile(
+    r"^(?:download\d*|doxie\b|scan\b|scn[_ -]|doc(?:ument)?\d*\b|new\s*document|img[_ -]|untitled|canon|page\s*\d|[\d_\-\s]+)(?:\.[^.]+)?$",
+    re.IGNORECASE,
+)
 
 # Already clean "YYYY-MM-DD Descriptive Title.pdf" (excluding generic scanner/timestamp names)
 CLEAN_ISO_RE = re.compile(r"^(19\d{2}|20\d{2})-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])\s+(.+)\.pdf$", re.IGNORECASE)
@@ -124,30 +130,160 @@ def collect_pdfs(root: Path, skip_top: set[str]) -> list[Path]:
     return pdfs
 
 
+def load_rename_state(state_path: Path) -> dict[str, Any]:
+    if not state_path.is_file():
+        return {"version": 1, "files": {}}
+    try:
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("files"), dict):
+            return data
+    except Exception:
+        pass
+    return {"version": 1, "files": {}}
+
+
+def save_rename_state(state_path: Path, state: dict[str, Any]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = state_path.with_suffix(state_path.suffix + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, state_path)
+
+
+def state_entry_matches(entry: Any, st: os.stat_result) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    return entry.get("size") == st.st_size and entry.get("mtime_ns") == st.st_mtime_ns
+
+
+def seed_rename_state(
+    root: Path,
+    skip_top: set[str],
+    state_path: Path,
+    from_log: Path | None = None,
+) -> tuple[int, int]:
+    """Seed incremental state from existing PDFs (optionally limited to cleanly processed paths in from_log)."""
+    allowed_paths: set[str] | None = None
+    if from_log is not None:
+        if not from_log.is_file():
+            raise SystemExit(f"Error: seed log not found: {from_log}")
+        allowed_paths = set()
+        for line in from_log.read_text(encoding="utf-8").splitlines():
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            if rec.get("status") == "error":
+                continue
+            if rec.get("new_path"):
+                allowed_paths.add(str(Path(rec["new_path"]).resolve()))
+            if rec.get("old_path") and rec.get("status") not in ("renamed", "renamed_date_std"):
+                allowed_paths.add(str(Path(rec["old_path"]).resolve()))
+
+    state = load_rename_state(state_path)
+    files_map: dict[str, Any] = state.setdefault("files", {})
+    now_iso = dt.datetime.now().astimezone().isoformat()
+
+    all_pdfs = collect_pdfs(root, skip_top)
+    seeded = 0
+    unseeded = 0
+    for pdf in all_pdfs:
+        resolved = str(pdf.resolve())
+        if allowed_paths is not None and resolved not in allowed_paths:
+            unseeded += 1
+            continue
+        try:
+            st = pdf.stat()
+        except OSError:
+            continue
+        files_map[resolved] = {
+            "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns,
+            "status": "seeded",
+            "updated": now_iso,
+        }
+        seeded += 1
+
+    save_rename_state(state_path, state)
+    return seeded, unseeded
+
+
+def send_notification(title: str, body: str) -> None:
+    if not shutil.which("notify-send"):
+        return
+    try:
+        subprocess.run(
+            ["notify-send", "-a", "Doxie Rename", title, body],
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+    except Exception:
+        pass
+
+
+def list_clean_siblings(pdf_path: Path, limit: int = 15) -> list[str]:
+    """Return up to `limit` clean/descriptive sibling PDF filenames in the same folder for naming consistency."""
+    siblings: list[str] = []
+    try:
+        for p in pdf_path.parent.iterdir():
+            if p.name == pdf_path.name or not p.is_file():
+                continue
+            if p.name.startswith(".") or not p.name.lower().endswith(".pdf"):
+                continue
+            if p.name.endswith((".!sync", ".rsls", ".tmp")):
+                continue
+            if GENERIC_FILENAME_RE.match(p.stem.strip()):
+                continue
+            siblings.append(p.name)
+    except OSError:
+        return []
+    # Sort descending so the most recent YYYY-MM-DD files appear first
+    siblings.sort(reverse=True)
+    return siblings[:limit]
+
+
 def build_rename_prompt(
     rel_folder: str,
     current_name: str,
     doc_text: str,
     profile: dict[str, Any],
     use_vision: bool,
+    sibling_names: list[str] | None = None,
+    validate_content: bool = False,
 ) -> tuple[str, str]:
     household = profile.get("household_description") or "a personal/family archive"
     people = list((profile.get("people") or {}).keys())
     people_hint = ", ".join(people) if people else "the relevant person"
+
+    validate_rule = (
+        "1. VALIDATE against the PDF content: KEEP (action='keep') if the current filename is ALREADY clear, "
+        "accurately matches the document's actual date, vendor/source, and subject, and either starts with 'YYYY-MM-DD ' "
+        "or is an undated reference/manual/book/brochure/warranty with a clean title. Do NOT rename an already-accurate "
+        "filename over minor stylistic preferences.\n"
+        "2. RENAME (action='rename') if the current filename is generic/vague (Doxie, Doc, Scan, download, New Document, IMG, SCN, "
+        "timestamps, random numbers/IDs, statement.pdf, receipt.pdf), uses messy/inconsistent dates "
+        "(e.g. '10-Oct-2026', '05-19-2022', '20180703 ...'), OR has a WRONG date, wrong vendor/source, or wrong description "
+        "compared to the actual PDF content.\n"
+        if validate_content
+        else "1. KEEP (action='keep') if the current filename is ALREADY clear, descriptive, accurate to the PDF content, "
+        "and either starts with 'YYYY-MM-DD ' or is an undated reference/manual/book/brochure/warranty with a clean title.\n"
+        "2. RENAME (action='rename') if the current filename is a generic scanner name (Doxie, Doc, Scan, download, New Document, IMG, SCN, timestamps, random numbers/IDs), "
+        "vague/unhelpful (statement.pdf, receipt.pdf, Print Vehicle Details.pdf, Document.pdf), uses messy/inconsistent dates "
+        "(e.g. '10-Oct-2026', '05-19-2022', 'Scan2019-06-29_192721 ...', '20180703 ...'), or doesn't describe the content.\n"
+    )
 
     sys_prompt = (
         f"You are a careful document naming assistant organizing PDFs in {household}. "
         "Your ONLY job is to decide whether a PDF's current filename should be KEPT or RENAMED to cleanly reflect its content. "
         "Files are NEVER moved—they stay in their current folder.\n\n"
         "Naming Rules:\n"
-        "1. KEEP (action='keep') if the current filename is ALREADY clear, descriptive, accurate to the PDF content, "
-        "and either starts with 'YYYY-MM-DD ' or is an undated reference/manual/book/brochure/warranty with a clean title.\n"
-        "2. RENAME (action='rename') if the current filename is a generic scanner name (Doxie, Doc, Scan, New Document, IMG, SCN, timestamps, random numbers/IDs), "
-        "vague/unhelpful (statement.pdf, receipt.pdf, Print Vehicle Details.pdf, Document.pdf), uses messy/inconsistent dates "
-        "(e.g. '10-Oct-2026', '05-19-2022', 'Scan2019-06-29_192721 ...', '20180703 ...'), or doesn't describe the content.\n"
+        f"{validate_rule}"
         "3. Format for renamed files:\n"
         "   - With date: 'YYYY-MM-DD Vendor or Source - Short Description.pdf' or 'YYYY-MM-DD Short Description.pdf'\n"
-        f"   - Include ' - <Person>' ({people_hint}) at the end ONLY if the document is for one specific person AND that person's name is NOT already in the folder path.\n"
+        "   - Date selection: when multiple dates appear, prefer the primary document/payment/transaction/issue date "
+        "(e.g. Date Paid over Pay Period End; Statement/Invoice/Visit Date over print/download timestamp).\n"
+        "   - Folder consistency: if sibling filenames from this folder are shown and represent the same document type, "
+        "MATCH their exact naming pattern (separator style, date choice, pay period / qualifier format, and person suffix).\n"
+        f"   - Include ' - <Person>' ({people_hint}) at the end ONLY if the document is for one specific person AND that person's name is NOT already in the folder path (unless sibling files omit/include it consistently).\n"
         "   - Without a clear date in the document or filename: 'Vendor or Source - Short Description.pdf' (NEVER invent a fake date!).\n"
         "   - Preserve helpful qualifiers from the existing filename (e.g. 'Signed', 'Paid', 'Draft', '(sold)', tax year, form number like W-2 / 1099-INT).\n"
         "   - Keep filenames concise (typically 30-85 chars), Title Case, cross-platform safe (no / \\ : * ? \" < > |), ending in lowercase '.pdf'.\n"
@@ -163,9 +299,18 @@ def build_rename_prompt(
     else:
         content_block = f'EXTRACTED PDF TEXT (first pages):\n"""\n{doc_text}\n"""'
 
+    siblings_block = ""
+    if sibling_names:
+        bullets = "\n".join(f"  - {name}" for name in sibling_names)
+        siblings_block = (
+            "Existing sibling PDFs in this folder (match their pattern if this is the same document type):\n"
+            f"{bullets}\n\n"
+        )
+
     usr_prompt = (
         f"Current folder: {rel_folder or '(root)'}\n"
         f"Current filename: {current_name}\n\n"
+        f"{siblings_block}"
         f"{content_block}\n\n"
         "Return JSON with: action ('rename'|'keep'), new_filename, document_date ('YYYY-MM-DD'|null), "
         "confidence ('high'|'medium'|'low'), reason (1 concise sentence)."
@@ -196,6 +341,8 @@ def analyze_pdf_for_rename(
     cfg: dict[str, Any],
     loaded_model: str,
     tier: str = "fast",
+    sibling_names: list[str] | None = None,
+    validate_content: bool = False,
 ) -> dict[str, Any]:
     profile = cfg.get("profile") or {}
     doc_text = fast_pdftotext(pdf_path, max_pages=2, max_chars=2800)
@@ -214,7 +361,18 @@ def analyze_pdf_for_rename(
             "used_vision": False,
         }
 
-    sys_prompt, usr_prompt = build_rename_prompt(rel_folder, pdf_path.name, doc_text, profile, use_vision)
+    if sibling_names is None:
+        sibling_names = list_clean_siblings(pdf_path)
+
+    sys_prompt, usr_prompt = build_rename_prompt(
+        rel_folder,
+        pdf_path.name,
+        doc_text,
+        profile,
+        use_vision,
+        sibling_names=sibling_names,
+        validate_content=validate_content,
+    )
     user_content: Any = (
         [
             {"type": "text", "text": usr_prompt},
@@ -231,7 +389,7 @@ def analyze_pdf_for_rename(
         ],
         "response_format": RENAME_RESPONSE_FORMAT,
         "reasoning_effort": "none" if tier == "fast" else "low",
-        "temperature": 0.1,
+        "temperature": 0.0,
         "max_tokens": 500 if tier == "fast" else 1400,
     }
     llm_base_url = (cfg.get("llm_url") or cfg["lmstudio_url"]).rstrip("/")
@@ -442,6 +600,37 @@ def main() -> int:
     parser.add_argument("--strong", action="store_true", help="Use strong model (DOXIE_FILER_MODEL_STRONG)")
     parser.add_argument("--resume", help="Resume from an existing JSONL run log")
     parser.add_argument(
+        "--incremental",
+        action="store_true",
+        help="Scheduled mode: only process new/modified PDFs not yet recorded in --state-file",
+    )
+    parser.add_argument(
+        "--validate-content",
+        action="store_true",
+        help="Also inspect PDFs that already have a YYYY-MM-DD filename to verify date/title against content",
+    )
+    parser.add_argument(
+        "--min-age-sec",
+        type=int,
+        default=0,
+        help="Skip files modified within the last N seconds (defaults to 60 in --incremental mode)",
+    )
+    parser.add_argument(
+        "--state-file",
+        default=str(DEFAULT_STATE_FILE),
+        help=f"Incremental state file (default: {DEFAULT_STATE_FILE})",
+    )
+    parser.add_argument(
+        "--seed-state",
+        action="store_true",
+        help="Initialize --state-file from existing PDFs (optionally filtered by --seed-log) without calling the LLM",
+    )
+    parser.add_argument(
+        "--seed-log",
+        help="Optional historical JSONL log for --seed-state (only paths cleanly processed in this log are seeded)",
+    )
+    parser.add_argument("--notify", action="store_true", help="Send a desktop notification when files are renamed or need review")
+    parser.add_argument(
         "--report-dir",
         default=str(core.STATE_DIR / "reports"),
         help="Directory for reports & undo logs (default: ~/.local/share/doxie-scanner/reports)",
@@ -457,7 +646,7 @@ def main() -> int:
     root_name = root_raw.name or "Archive"
     root = root_raw.resolve()
     report_dir = Path(args.report_dir).expanduser()
-    report_dir.mkdir(parents=True, exist_ok=True)
+    state_path = Path(args.state_file).expanduser()
 
     profile = cfg.get("profile") or {}
     skip_top = set(DEFAULT_SKIP_TOP_DIRS)
@@ -465,8 +654,16 @@ def main() -> int:
         if "/" not in p:
             skip_top.add(p)
 
+    if args.seed_state:
+        from_log = Path(args.seed_log).expanduser() if args.seed_log else None
+        seeded, unseeded = seed_rename_state(root, skip_top, state_path, from_log=from_log)
+        print(f"Seeded {seeded:,} PDF(s) into {state_path} ({unseeded:,} left unseeded for next run).", flush=True)
+        return 0
+
     run_stamp = dt.datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     started_at = dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
+    now_ts = time.time()
+    min_age = args.min_age_sec if args.min_age_sec > 0 else (60 if args.incremental else 0)
 
     records: list[dict[str, Any]] = []
     done_paths: set[str] = set()
@@ -493,28 +690,78 @@ def main() -> int:
         report_md = report_dir / f"rename-report-{suffix}.md"
         report_csv = report_dir / f"rename-report-{suffix}.csv"
 
+    state = load_rename_state(state_path) if args.incremental else {"version": 1, "files": {}}
+    state_files: dict[str, Any] = state.setdefault("files", {})
+
     all_pdfs = collect_pdfs(root, skip_top)
-    todo = [p for p in all_pdfs if str(p) not in done_paths]
+    live_paths = {str(p.resolve()) for p in all_pdfs}
+    todo: list[Path] = []
+    skipped_state = 0
+    skipped_fresh = 0
+
+    for p in all_pdfs:
+        sp = str(p)
+        if sp in done_paths:
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if min_age and (now_ts - st.st_mtime) < min_age:
+            skipped_fresh += 1
+            continue
+        if args.incremental and state_entry_matches(state_files.get(str(p.resolve())), st):
+            skipped_state += 1
+            continue
+        todo.append(p)
+
     if args.limit:
         todo = todo[: args.limit]
+
+    # Prune deleted files from incremental state on a clean full scan
+    if args.incremental and not args.dry_run and not args.limit:
+        stale_keys = [k for k in list(state_files.keys()) if k not in live_paths]
+        if stale_keys:
+            for k in stale_keys:
+                state_files.pop(k, None)
+            save_rename_state(state_path, state)
+
+    if args.incremental and not todo:
+        msg = f"doxie-rename incremental: 0 new/modified PDFs found ({skipped_state:,} unchanged in state)"
+        if skipped_fresh:
+            msg += f", {skipped_fresh} recently modified deferred (min-age={min_age}s)"
+        print(msg + ".", flush=True)
+        return 0
 
     tier = "strong" if args.strong else "fast"
     model_key = cfg["model_strong"] if tier == "strong" else cfg["model_fast"]
     loaded_model = core.ensure_lmstudio_model(cfg, model_key)
 
     total_all = len(records) + len(todo)
+    mode_desc = []
+    if args.incremental:
+        mode_desc.append("INCREMENTAL")
+    if args.validate_content:
+        mode_desc.append("VALIDATE")
+    mode_desc.append("DRY RUN" if args.dry_run else "LIVE")
     print(
-        f"doxie-rename starting ({'DRY RUN' if args.dry_run else 'LIVE'}): "
-        f"{len(todo):,} PDFs to process ({len(records):,} already done) | model={loaded_model}",
+        f"doxie-rename starting ({' '.join(mode_desc)}): "
+        f"{len(todo):,} PDFs to process ({len(records) + skipped_state:,} already done) | model={loaded_model}",
         flush=True,
     )
-    print(f"  Log:    {log_path}", flush=True)
-    print(f"  Report: {report_md}", flush=True)
 
     t0 = time.time()
     processed_this_run = 0
+    run_records: list[dict[str, Any]] = []
 
-    with log_path.open("a", encoding="utf-8") as log_f:
+    report_dir.mkdir(parents=True, exist_ok=True)
+    write_streaming_log = not args.incremental or bool(args.resume)
+    log_f = log_path.open("a", encoding="utf-8") if write_streaming_log else None
+    if write_streaming_log:
+        print(f"  Log:    {log_path}", flush=True)
+        print(f"  Report: {report_md}", flush=True)
+
+    try:
         for pdf in todo:
             processed_this_run += 1
             idx = len(records) + 1
@@ -539,13 +786,13 @@ def main() -> int:
             }
 
             try:
-                # 1. Fast path: already clean "YYYY-MM-DD Descriptive Title.pdf"
-                if is_already_clean_iso(pdf.name):
+                # 1. Fast path: already clean "YYYY-MM-DD Descriptive Title.pdf" (skipped when --validate-content is set)
+                if not args.validate_content and is_already_clean_iso(pdf.name):
                     rec["status"] = "kept_clean_iso"
                     rec["reason"] = "Already follows clean YYYY-MM-DD descriptive format."
                 else:
                     # 2. Fast path: human-written "YYYYMMDD Descriptive Title.pdf" -> "YYYY-MM-DD Descriptive Title.pdf"
-                    std_ymd = try_compact_ymd_standardize(pdf.name)
+                    std_ymd = None if args.validate_content else try_compact_ymd_standardize(pdf.name)
                     if std_ymd and std_ymd != pdf.name:
                         dest = safe_rename_in_place(pdf, std_ymd, dry_run=args.dry_run)
                         rec["new_name"] = dest.name
@@ -556,8 +803,17 @@ def main() -> int:
                         rec["document_date"] = std_ymd[:10]
                         rec["reason"] = "Standardized compact YYYYMMDD date prefix to YYYY-MM-DD while preserving descriptive title."
                     else:
-                        # 3. Local LLM analysis (with automatic Vision fallback for image-only/handwritten scans)
-                        res = analyze_pdf_for_rename(pdf, rel_folder, cfg, loaded_model, tier=tier)
+                        # 3. Local LLM analysis (with sibling context & automatic Vision fallback)
+                        siblings = list_clean_siblings(pdf)
+                        res = analyze_pdf_for_rename(
+                            pdf,
+                            rel_folder,
+                            cfg,
+                            loaded_model,
+                            tier=tier,
+                            sibling_names=siblings,
+                            validate_content=args.validate_content,
+                        )
                         rec["method"] = "llm_vision" if res.get("used_vision") else "llm"
                         rec["used_vision"] = bool(res.get("used_vision"))
                         rec["confidence"] = res.get("confidence", "low")
@@ -578,25 +834,83 @@ def main() -> int:
                 rec["error"] = str(exc)
 
             records.append(rec)
-            log_f.write(json.dumps(rec) + "\n")
-            log_f.flush()
+            run_records.append(rec)
+            if log_f is not None:
+                log_f.write(json.dumps(rec) + "\n")
+                log_f.flush()
 
-            if rec["status"] in ("renamed", "renamed_date_std", "would_rename") or processed_this_run % 25 == 0 or processed_this_run == len(todo):
+            if args.incremental and not args.dry_run and rec["status"] != "error":
+                old_resolved = str(Path(rec["old_path"]).resolve())
+                final_path = Path(rec["new_path"])
+                try:
+                    st_final = final_path.stat()
+                    final_resolved = str(final_path.resolve())
+                    if final_resolved != old_resolved:
+                        state_files.pop(old_resolved, None)
+                    state_files[final_resolved] = {
+                        "size": st_final.st_size,
+                        "mtime_ns": st_final.st_mtime_ns,
+                        "status": rec["status"],
+                        "updated": rec["timestamp"],
+                    }
+                except OSError:
+                    pass
+                if processed_this_run % 25 == 0:
+                    save_rename_state(state_path, state)
+
+            if rec["status"] in ("renamed", "renamed_date_std", "would_rename", "error", "skipped_low_confidence") or processed_this_run % 25 == 0 or processed_this_run == len(todo):
                 elapsed = time.time() - t0
                 rate = processed_this_run / max(elapsed, 0.01)
                 eta_min = (len(todo) - processed_this_run) / max(rate, 0.001) / 60.0
                 if rec["status"] in ("renamed", "renamed_date_std", "would_rename"):
                     vis = " [vision]" if rec["used_vision"] else ""
                     print(f"[{idx}/{total_all}] {rec['status']}{vis}: {rel_folder}/{rec['old_name']} -> {rec['new_name']}", flush=True)
+                elif rec["status"] in ("error", "skipped_low_confidence"):
+                    print(f"[{idx}/{total_all}] {rec['status']}: {rel_folder}/{rec['old_name']} ({rec.get('error') or rec.get('reason')})", flush=True)
                 else:
                     print(f"[{idx}/{total_all}] {rec['status']} ({rate:.2f} pdf/s, ETA ~{eta_min:.1f}m): {rec['old_name']}", flush=True)
 
-            if processed_this_run % 100 == 0:
+            if write_streaming_log and processed_this_run % 100 == 0:
                 write_reports(records, report_md, report_csv, log_path, args.dry_run, started_at, root_name=root_name)
+    finally:
+        if log_f is not None:
+            log_f.close()
+
+    if args.incremental and not args.dry_run:
+        save_rename_state(state_path, state)
+
+    counts = collections.Counter(r["status"] for r in run_records)
+    changed_count = counts["renamed"] + counts["renamed_date_std"] + counts["would_rename"]
+    review_count = counts["skipped_low_confidence"] + counts["error"]
+    elapsed_min = (time.time() - t0) / 60.0
+
+    # In incremental live mode, avoid cluttering report dir when every new PDF was already valid and kept
+    if args.incremental and not args.dry_run and not args.resume and changed_count == 0 and review_count == 0:
+        print(
+            f"\nDONE in {elapsed_min:.1f} min — validated {len(run_records):,} new PDF(s), 0 renamed "
+            f"(kept_llm={counts['kept_llm']:,}, kept_clean_iso={counts['kept_clean_iso']:,}).",
+            flush=True,
+        )
+        return 0
+
+    if not write_streaming_log:
+        with log_path.open("w", encoding="utf-8") as lf:
+            for r in records:
+                lf.write(json.dumps(r) + "\n")
 
     write_reports(records, report_md, report_csv, log_path, args.dry_run, started_at, root_name=root_name)
-    elapsed_min = (time.time() - t0) / 60.0
     print(f"\nDONE in {elapsed_min:.1f} min! Report saved to:\n  {report_md}\n  {report_csv}\nUndo log:\n  {log_path}", flush=True)
+
+    if args.notify and not args.dry_run and (changed_count > 0 or review_count > 0):
+        parts = []
+        if changed_count:
+            parts.append(f"Renamed {changed_count:,} PDF{'s' if changed_count != 1 else ''}")
+        if review_count:
+            parts.append(f"{review_count:,} need review")
+        send_notification(
+            f"Doxie Rename ({root_name})",
+            ", ".join(parts) + f". Report: {report_md.name}",
+        )
     return 0
 
 

@@ -1,0 +1,9 @@
+[Unit]
+Description=Run doxie-rename weekly on Thursday at 07:10
+
+[Timer]
+OnCalendar=Thu *-*-* 07:10:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
